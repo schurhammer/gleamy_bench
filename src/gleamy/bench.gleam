@@ -1,8 +1,11 @@
 import gleam/bool
+import gleam/dict
 import gleam/float
 import gleam/int
 import gleam/io
 import gleam/list
+import gleam/option.{None, Some}
+import gleam/result
 import gleam/string
 import gleam/string_tree
 
@@ -18,17 +21,22 @@ pub fn now() -> Float {
   int.to_float(ns) /. 1_000_000.0
 }
 
-pub type Input(a) {
+type Input(a) {
   Input(label: String, value: a)
 }
 
-pub type Function(a, b) {
+type Function(a, b) {
   Function(label: String, function: fn(a) -> b)
   SetupFunction(label: String, setup_function: fn(a) -> fn(a) -> b)
 }
 
 pub type Set {
   Set(input: String, function: String, reps: List(Float))
+}
+
+/// Set with formatted the strings for display
+type DisplaySet {
+  DisplaySet(input: String, function: String, columns: List(String))
 }
 
 pub type Metric {
@@ -42,25 +50,15 @@ pub type Metric {
   Custom(name: String, calculate: fn(Set) -> Float)
 }
 
-pub type DisplaySettings {
-  DisplaySettings(
-    label_width: Int,
-    column_width: Int,
-    quiet_output: Bool,
-    decimals: Int,
-  )
-}
-
-pub const default_display = DisplaySettings(
-  label_width: 20,
-  column_width: 14,
-  quiet_output: False,
-  decimals: 4,
-)
-
 pub const default_warmup_ms = 500
 
 pub const default_measurement_ms = 2000
+
+pub const min_column_width = 6
+
+pub const min_label_width = 10
+
+pub const default_decimals = 4
 
 pub type HasNotRan
 
@@ -70,9 +68,10 @@ pub opaque type BenchMark(a, b, state) {
   BenchMark(
     rev_inputs: List(Input(a)),
     rev_functions: List(Function(a, b)),
-    display: DisplaySettings,
     warmup_ms: Int,
     measurement_ms: Int,
+    quiet_output: Bool,
+    decimals: Int,
     results: List(Set),
   )
 }
@@ -81,9 +80,10 @@ pub fn new() -> BenchMark(a, b, HasNotRan) {
   BenchMark(
     rev_inputs: [],
     rev_functions: [],
-    display: default_display,
     warmup_ms: default_warmup_ms,
     measurement_ms: default_measurement_ms,
+    quiet_output: False,
+    decimals: default_decimals,
     results: [],
   )
 }
@@ -126,15 +126,22 @@ pub fn add_setup_function(
   BenchMark(..bench, rev_functions:)
 }
 
-/// Customize display settings, check out: `bench.default_display`
-pub fn display_settings(
+/// How many decimals to show
+pub fn decimals(
   bench: BenchMark(a, b, HasNotRan),
-  display: DisplaySettings,
+  decimals: Int,
 ) -> BenchMark(a, b, HasNotRan) {
-  BenchMark(..bench, display:)
+  BenchMark(..bench, decimals:)
 }
 
-/// Set warmup in milliseconds and measurement in milliseconds
+/// Don't print to stdout
+pub fn quiet_output(
+  bench: BenchMark(a, b, HasNotRan),
+) -> BenchMark(a, b, HasNotRan) {
+  BenchMark(..bench, quiet_output: True)
+}
+
+/// Set warmup and measurement in milliseconds
 pub fn set_duration(
   bench: BenchMark(a, b, HasNotRan),
   warmup_ms: Int,
@@ -148,7 +155,7 @@ pub fn run(bench: BenchMark(a, b, HasNotRan)) -> BenchMark(a, b, HasRan) {
     panic as "Should have functions already"
   })
 
-  let display = bench.display
+  io.println("")
 
   let results =
     list.fold_right(bench.rev_inputs, [], fn(out, input) {
@@ -160,10 +167,9 @@ pub fn run(bench: BenchMark(a, b, HasNotRan)) -> BenchMark(a, b, HasRan) {
           SetupFunction(label, setup_fun) -> #(label, setup_fun(input_value))
         }
 
-        case display.quiet_output {
+        case bench.quiet_output {
           True -> Nil
-          False ->
-            io.println("benching set " <> input_label <> " " <> fun_label)
+          False -> io.println("Benching...")
         }
 
         let _warmup =
@@ -179,10 +185,55 @@ pub fn run(bench: BenchMark(a, b, HasNotRan)) -> BenchMark(a, b, HasRan) {
 }
 
 pub fn display(bench: BenchMark(a, b, HasRan), metrics: List(Metric)) {
-  let header = header_row(metrics, bench.display)
-  let body = list.map(bench.results, stat_row(_, metrics, bench.display))
-  [header, ..body]
-  |> string.join("\n")
+  let into_label_width = fn(into_length: fn(Set) -> Int) {
+    bench.results
+    |> list.map(into_length)
+    |> list.max(int.compare)
+    |> result.unwrap(min_label_width)
+    |> int.max(min_label_width)
+  }
+
+  let input_str_length = fn(res: Set) { string.length(res.input) }
+  let input_label_width = into_label_width(input_str_length)
+  let function_str_length = fn(res: Set) { string.length(res.function) }
+  let function_label_width = into_label_width(function_str_length)
+
+  let display_sets =
+    list.map(bench.results, fn(set) {
+      into_display_set(
+        input_label_width,
+        function_label_width,
+        set,
+        metrics,
+        bench.decimals,
+      )
+    })
+
+  let column_widths =
+    list.fold(display_sets, dict.new(), fn(column_widths, set) {
+      use acc, column, idx <- list.index_fold(set.columns, column_widths)
+      let item_col_width = string.length(column)
+
+      dict.upsert(acc, idx, fn(highest_col_width) {
+        case highest_col_width {
+          Some(highest_col_width) -> int.max(highest_col_width, item_col_width)
+          None -> int.max(min_column_width, item_col_width)
+        }
+      })
+    })
+
+  let header =
+    header_row(input_label_width, function_label_width, metrics, column_widths)
+
+  let body =
+    display_sets
+    |> list.map(fn(set) { display_set_into_str(set, column_widths) })
+    |> string.join("\n")
+
+  string_tree.new()
+  |> string_tree.append(header)
+  |> string_tree.append("\n" <> body <> "\n")
+  |> string_tree.to_string
 }
 
 fn mean(data: List(Float)) -> Float {
@@ -267,31 +318,22 @@ pub fn repeat(n: Int, fun: fn(a) -> b) {
   fn(input: a) { do_repeat(n, input, fun) }
 }
 
-fn format_float(f: Float, display: DisplaySettings) {
-  let decimals = display.decimals
-  let column_width = display.column_width
-  let assert Ok(factor) = int.power(10, int.to_float(decimals))
-  let whole = float.truncate(f)
-  let decimal = float.truncate(f *. factor) - whole * float.truncate(factor)
-
-  let integers =
-    string.pad_start(int.to_string(whole), column_width - decimals - 1, " ")
-
-  let decimals = string.pad_start(int.to_string(decimal), display.decimals, "0")
-
-  integers <> "." <> decimals
-}
-
-fn header_row(metrics: List(Metric), display: DisplaySettings) -> String {
-  let input_header = string.pad_end("Input", display.label_width, " ")
-  let function_header = string.pad_end("Function", display.label_width, " ")
+fn header_row(
+  input_label_length: Int,
+  function_label_length: Int,
+  metrics: List(Metric),
+  column_widths: dict.Dict(Int, Int),
+) -> String {
+  let input_header = string.pad_end("Input", input_label_length, " ")
+  let function_header = string.pad_end("Function", function_label_length, " ")
 
   let output =
     string_tree.new()
-    |> string_tree.append(input_header <> "|")
-    |> string_tree.append(function_header <> "|")
+    |> string_tree.append(
+      "| " <> input_header <> " | " <> function_header <> " | ",
+    )
 
-  list.fold(metrics, output, fn(output, metric) {
+  list.index_fold(metrics, output, fn(output, metric, idx) {
     let metric = case metric {
       P(n) -> "P" <> int.to_string(n)
       IPS -> "IPS"
@@ -302,18 +344,27 @@ fn header_row(metrics: List(Metric), display: DisplaySettings) -> String {
       SDPercent -> "SD%"
       Custom(name, _) -> name
     }
-    let metric_str = string.pad_start(metric, display.label_width, " ")
-    string_tree.append(output, metric_str <> "|")
+
+    let column_width = get_column_width(column_widths, idx)
+    let column_str = string.pad_start(metric, column_width, " ")
+    string_tree.append(output, column_str <> " | ")
   })
   |> string_tree.to_string
 }
 
-fn stat_row(set: Set, metrics: List(Metric), display: DisplaySettings) -> String {
-  [
-    string.pad_end(set.input, display.label_width, " "),
-    string.pad_end(set.function, display.label_width, " "),
-    ..list.map(metrics, fn(stat) {
-      let stat = case stat {
+fn into_display_set(
+  input_label_width: Int,
+  function_label_width: Int,
+  set: Set,
+  metrics: List(Metric),
+  decimals: Int,
+) -> DisplaySet {
+  let input = string.pad_end(set.input, input_label_width, " ")
+  let function = string.pad_end(set.function, function_label_width, " ")
+
+  let columns =
+    list.map(metrics, fn(metric) {
+      let f = case metric {
         P(n) -> percentile(n, set.reps)
         IPS ->
           1000.0 *. int.to_float(list.length(set.reps)) /. float.sum(set.reps)
@@ -324,10 +375,38 @@ fn stat_row(set: Set, metrics: List(Metric), display: DisplaySettings) -> String
         SDPercent -> 100.0 *. standard_deviation(set.reps) /. mean(set.reps)
         Custom(_, calc) -> calc(set)
       }
-      stat
-      |> format_float(display)
-      |> string.pad_start(display.column_width, " ")
+
+      // format float
+      let assert Ok(factor) = int.power(10, int.to_float(decimals))
+      let integer = float.truncate(f)
+      let decimal =
+        float.truncate(f *. factor) - integer * float.truncate(factor)
+
+      let integers = int.to_string(integer)
+      let decimals = int.to_string(decimal)
+
+      integers <> "." <> decimals
     })
-  ]
-  |> string.join("|")
+
+  DisplaySet(input, function:, columns:)
+}
+
+fn display_set_into_str(set: DisplaySet, column_widths: dict.Dict(Int, Int)) {
+  let output =
+    string_tree.append(
+      string_tree.new(),
+      "| " <> set.input <> " | " <> set.function <> " | ",
+    )
+
+  list.index_fold(set.columns, output, fn(output, column, idx) {
+    let column_width = get_column_width(column_widths, idx)
+    let column_str = string.pad_start(column, column_width, " ")
+
+    string_tree.append(output, column_str <> " | ")
+  })
+  |> string_tree.to_string
+}
+
+fn get_column_width(column_widths: dict.Dict(Int, Int), col_idx: Int) {
+  dict.get(column_widths, col_idx) |> result.unwrap(min_column_width)
 }
