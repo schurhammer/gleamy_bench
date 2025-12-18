@@ -7,21 +7,29 @@ A library for benchmarking gleam code.
 
 # How To
 
+(_These instructions are working as of December 19 2025._)
+
+1. First, create a file: `src/<YOUR_PACKAGE_NAME>_dev.gleam`
+2. Then, you must define a `pub fn main() -> Nil {}` within that file (refer below for an example).
+3. Finally, run `gleam dev console`, which will run the main function in `_dev.gleam`
+
 ```gleam
 import gleamy/bench
 
-// ...
+// ... 
 
-bench.run(
-  [
-    bench.Input("pre-sorted list", list.range(1, 100_000)),
-    bench.Input("reversed list", list.reverse(list.range(1, 100_000))),
-  ],
-  [bench.Function("list.sort()", sort_int)],
-  [bench.Duration(1000), bench.Warmup(100)],
-)
-|> bench.table([bench.IPS, bench.Min, bench.P(99)])
-|> io.println()
+pub fn main() -> Nil {
+  bench.run(
+    [
+      bench.Input("pre-sorted list", list.range(1, 100_000)),
+      bench.Input("reversed list", list.reverse(list.range(1, 100_000))),
+    ],
+    [bench.Function("list.sort()", sort_int)],
+    [bench.Duration(1000), bench.Warmup(100)],
+  )
+  |> bench.table([bench.IPS, bench.Min, bench.P(99)])
+  |> io.println()
+}
 ```
 
 A benchmark is defined by giving a list of inputs and a list of functions to run on those inputs. Each input + function combination will be timed.
