@@ -37,6 +37,7 @@ pub type Stat {
   Mean
   SD
   SDPercent
+  Samples
   Stat(name: String, calculate: fn(Set) -> Float)
 }
 
@@ -92,6 +93,7 @@ fn max(data: List(Float)) -> Float {
 fn do_repeat_until(
   acc: List(Float),
   stop: Float,
+  max_samples: Int,
   value: a,
   fun: fn(a) -> b,
 ) -> List(Float) {
@@ -99,13 +101,14 @@ fn do_repeat_until(
   let _result = fun(value)
   let end = now()
   case end {
-    _ if end <. stop -> do_repeat_until([end -. start, ..acc], stop, value, fun)
-    _ -> acc
+    _ if end <. stop && max_samples > 1 ->
+      do_repeat_until([end -. start, ..acc], stop, max_samples - 1, value, fun)
+    _ -> [end -. start, ..acc]
   }
 }
 
-fn repeat_until(duration: Float, value: a, fun: fn(a) -> b) {
-  do_repeat_until([], now() +. duration, value, fun)
+fn repeat_until(duration: Float, max_samples: Int, value: a, fun: fn(a) -> b) {
+  do_repeat_until([], now() +. duration, max_samples, value, fun)
 }
 
 pub type Option {
@@ -113,10 +116,11 @@ pub type Option {
   Duration(ms: Int)
   Decimals(n: Int)
   Quiet
+  MaxSamples(n: Int)
 }
 
 pub type Options {
-  Options(warmup: Int, duration: Int, decimals: Int, quiet: Bool)
+  Options(warmup: Int, duration: Int, decimals: Int, quiet: Bool, max_samples: Int)
 }
 
 pub type BenchResults {
@@ -124,7 +128,7 @@ pub type BenchResults {
 }
 
 fn default_options() -> Options {
-  Options(warmup: 500, duration: 2000, decimals: 4, quiet: False)
+  Options(warmup: 500, duration: 2000, decimals: 4, quiet: False, max_samples: 1_000_000)
 }
 
 fn apply_options(default: Options, options: List(Option)) -> Options {
@@ -136,6 +140,7 @@ fn apply_options(default: Options, options: List(Option)) -> Options {
         Duration(ms) -> apply_options(Options(..default, duration: ms), xs)
         Decimals(n) -> apply_options(Options(..default, decimals: n), xs)
         Quiet -> apply_options(Options(..default, quiet: True), xs)
+        MaxSamples(n) -> apply_options(Options(..default, max_samples: n), xs)
       }
   }
 }
@@ -158,8 +163,10 @@ pub fn run(
               io.println("benching set " <> input_label <> " " <> fun_label)
             }
           }
-          let _warmup = repeat_until(int.to_float(options.warmup), input, fun)
-          let timings = repeat_until(int.to_float(options.duration), input, fun)
+          let _warmup =
+            repeat_until(int.to_float(options.warmup), options.max_samples, input, fun)
+          let timings =
+            repeat_until(int.to_float(options.duration), options.max_samples, input, fun)
           Set(input_label, fun_label, timings)
         }
         SetupFunction(fun_label, setup_fun) -> {
@@ -170,12 +177,18 @@ pub fn run(
             }
           }
           let fun = setup_fun(input)
-          let _warmup = repeat_until(int.to_float(options.warmup), input, fun)
-          let timings = repeat_until(int.to_float(options.duration), input, fun)
+          let _warmup =
+            repeat_until(int.to_float(options.warmup), options.max_samples, input, fun)
+          let timings =
+            repeat_until(int.to_float(options.duration), options.max_samples, input, fun)
           Set(input_label, fun_label, timings)
         }
       }
     })
+  case options.quiet {
+    True -> Nil
+    False -> io.println("")
+  }
   BenchResults(options, results)
 }
 
@@ -193,8 +206,6 @@ pub fn repeat(n: Int, fun: fn(a) -> b) {
   fn(input: a) { do_repeat(n, input, fun) }
 }
 
-const name_pad = 20
-
 const stat_pad = 14
 
 fn format_float(f: Float, decimals: Int) {
@@ -208,31 +219,45 @@ fn format_float(f: Float, decimals: Int) {
   ])
 }
 
-fn header_row(stats: List(Stat)) -> String {
+fn stat_name(stat: Stat) -> String {
+  case stat {
+    P(n) -> "P" <> int.to_string(n)
+    IPS -> "IPS"
+    Min -> "Min"
+    Max -> "Max"
+    Mean -> "Mean"
+    SD -> "SD"
+    SDPercent -> "SD%"
+    Samples -> "Samples"
+    Stat(name, _) -> name
+  }
+}
+
+fn header_row(
+  stats: List(Stat),
+  input_pad: Int,
+  fun_pad: Int,
+) -> String {
   [
-    string.pad_end("Input", name_pad, " "),
-    string.pad_end("Function", name_pad, " "),
+    string.pad_end("Input", input_pad, " "),
+    string.pad_end("Function", fun_pad, " "),
     ..list.map(stats, fn(stat) {
-      let stat = case stat {
-        P(n) -> "P" <> int.to_string(n)
-        IPS -> "IPS"
-        Min -> "Min"
-        Max -> "Max"
-        Mean -> "Mean"
-        SD -> "SD"
-        SDPercent -> "SD%"
-        Stat(name, _) -> name
-      }
-      string.pad_start(stat, stat_pad, " ")
+      string.pad_start(stat_name(stat), stat_pad, " ")
     })
   ]
   |> string.join("")
 }
 
-fn stat_row(set: Set, stats: List(Stat), options: Options) -> String {
+fn stat_row(
+  set: Set,
+  stats: List(Stat),
+  options: Options,
+  input_pad: Int,
+  fun_pad: Int,
+) -> String {
   [
-    string.pad_end(set.input, name_pad, " "),
-    string.pad_end(set.function, name_pad, " "),
+    string.pad_end(set.input, input_pad, " "),
+    string.pad_end(set.function, fun_pad, " "),
     ..list.map(stats, fn(stat) {
       let stat = case stat {
         P(n) -> percentile(n, set.reps)
@@ -243,19 +268,32 @@ fn stat_row(set: Set, stats: List(Stat), options: Options) -> String {
         Mean -> mean(set.reps)
         SD -> standard_deviation(set.reps)
         SDPercent -> 100.0 *. standard_deviation(set.reps) /. mean(set.reps)
+        Samples -> int.to_float(list.length(set.reps))
         Stat(_, calc) -> calc(set)
       }
       stat
       |> format_float(options.decimals)
-      |> string.pad_start(stat_pad, " ")
     })
   ]
   |> string.join("")
 }
 
 pub fn table(result: BenchResults, stats: List(Stat)) -> String {
-  let header = header_row(stats)
-  let body = list.map(result.sets, stat_row(_, stats, result.options))
+  let input_pad =
+    result.sets
+    |> list.map(fn(s) { string.length(s.input) })
+    |> list.fold(5, int.max)
+    |> int.add(2)
+    |> int.max(20)
+  let fun_pad =
+    result.sets
+    |> list.map(fn(s) { string.length(s.function) })
+    |> list.fold(8, int.max)
+    |> int.add(2)
+    |> int.max(20)
+  let header = header_row(stats, input_pad, fun_pad)
+  let body =
+    list.map(result.sets, stat_row(_, stats, result.options, input_pad, fun_pad))
   [header, ..body]
   |> string.join("\n")
 }

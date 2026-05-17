@@ -18,6 +18,19 @@ pub fn main() {
   gleeunit.main()
 }
 
+pub fn bench_wide_columns_test() {
+  bench.run(
+    [bench.Input("a very long input name here", 10)],
+    [bench.Function("and a very long function name", fn(ms) { sleep(ms) })],
+    [bench.Duration(100), bench.Warmup(10), bench.Decimals(0), bench.Quiet],
+  )
+  |> bench.table([bench.IPS, bench.Min])
+  |> should.equal(
+    "Input                        Function                                  IPS           Min
+a very long input name here  and a very long function name             99.0           10.0",
+  )
+}
+
 pub fn bench_run_test() {
   bench.run(
     [bench.Input("10ms", 10), bench.Input("20ms", 20)],
@@ -26,7 +39,7 @@ pub fn bench_run_test() {
       bench.SetupFunction("sleep2", fn(ms) { fn(_) { sleep(ms) } }),
       bench.SetupFunction("sleep3", fn(_) { fn(ms) { sleep(ms) } }),
     ],
-    [bench.Duration(100), bench.Warmup(10), bench.Decimals(0)],
+    [bench.Duration(100), bench.Warmup(10), bench.Decimals(0), bench.Quiet],
   )
   |> bench.table([bench.IPS, bench.Min, bench.P(99)])
   |> should.equal(
