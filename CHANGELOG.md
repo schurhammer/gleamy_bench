@@ -1,5 +1,13 @@
 # Changelog
 
+## NEXT
+
+- Upgrade stdlib version; fix removed `list.range`.
+- Added `max_samples` configuration to `Options` to restrict the number of
+  samples collected per scenario. Defaults to 1,000,000 samples.
+- Added the number of samples collected to output.
+- Improved formatting when labels are wider than 20 characters.
+
 ## v0.6.0
 
 - upgrade stdlib version
